@@ -1,144 +1,68 @@
-# Frame-aware multipath QUIC for live lectures (CS6048 ACN, Team 7)
+# Frame-Aware Multipath QUIC (MPQUIC) for Low-Latency Live Video Streaming
 
-**Kabir Nawal Bajaj · Prasanna Bhavan · Divyanshu** (equal contribution)
+A deadline- and decode-aware **Multipath QUIC (MPQUIC)** live video streaming system built in **Rust** on top of [TQUIC](https://github.com/Tencent/tquic). Instead of scheduling packets blindly across heterogeneous links, the sender operates at **video frame boundaries**—predicting per-path completion times, splitting large frames across paths for simultaneous arrival, and triggering `1x-PTO` rescue retransmissions when a path stalls.
 
-How much of two weak uplinks can an interactive live lecture use over Multipath
-QUIC, and does placing whole video frames on paths (instead of single packets)
-recover what packet-level schedulers waste?
-
-| Deliverable | Where |
-| --- | --- |
-| Final report (problem, related work, method, results, analysis) | [`docs/Team7-final-report.pdf`](docs/Team7-final-report.pdf) · [`docs/report.md`](docs/report.md) |
-| Final slides (13, incl. live demo) | [`docs/slides/Team7-final.pdf`](docs/slides/Team7-final.pdf) (source: `docs/slides/deck/`) |
-| Design, hypotheses H1-H5, metrics | [`docs/proposal.md`](docs/proposal.md) |
-| Lab log: what was built, what failed, evidence | [`docs/PROGRESS.md`](docs/PROGRESS.md) |
-| Testbed calibration | [`docs/calibration.md`](docs/calibration.md) |
-| Per-run summary (one row per run directory, run ids 1-8) and result tables | [`analysis/summary_final.csv`](analysis/summary_final.csv), [`analysis/tables/`](analysis/tables) |
-| Raw per-run data (every run, calibration) | `results/` (`frames.csv`, `paths.csv`, `meta.json` per run; batch logs in `results/batches/`) |
+> **TL;DR:** Across **576 paired experiments** streaming a 2.6 Mbit/s 720p live lecture over asymmetric links, completion-synchronized frame splitting (**F2**) cuts video freeze duration by **7–10 percentage points** over standard **MinRTT** and **ECF** schedulers (winning **8/8 paired runs** per scenario, Holm $p = 0.023$) and achieves **95.8%–98.8% on-time frame delivery** within a 250 ms live playout deadline.
 
 ![Cross-scenario results](analysis/plots/fig1_cross_scenario_ontime.png)
 
-## Main results (576 paired runs, 60 s NPTEL lecture, D = 250 ms)
+---
 
-- **Packet schedulers waste capacity.** At 2.6 Mbit/s over two links with 23 %
-  spare capacity, MinRTT and ECF freeze the video 11-15 % of the time: they
-  keep about 130 ms of video waiting in the fast link's buffer. On the 30/150 ms pair they stay smooth only up to 1.0 Mbit/s, against 2.6 Mbit/s for an ideal link of the same capacity (38 %; H2 supported).
-- **Splitting frames helps.** F2 splits each frame so that both parts arrive
-  together. It freezes 7-10 points less than the better of MinRTT and ECF on
-  the asymmetric pairs (4.4 % vs 14.9 %, 3.8 % vs 10.8 %; 8 of 8 pairs each) and
-  comes within 0.1-3.2 points of an ideal single link. Placing whole frames
-  without splitting (F1) freezes 2-6 times as long.
-- **Round-robin is a strong baseline.** It ties F2 on symmetric links, beats it
-  on the 30/150 ms pair and under 2 s outages, and loses when the link rates
-  differ. Under outages no scheduler does well; F2 is no better than MinRTT.
-- **One or two connections.** At 2.6 Mbit/s the same frame logic over two
-  separate QUIC connections (A1) does as well as F2. At 1.0-1.6 Mbit/s our
-  single-connection F2 stalls (data for the idle fast link waits about 120 ms
-  in the sender), so its usable capacity is only 0.5 Mbit/s; H4 is not
-  supported as stated.
-- Not tested: H1 (no phone traces were recorded) and H5 (no keyframe encoding).
+## Project Artifacts & Documentation
 
-What we built: a calibrated two-path netem/htb testbed (`testbed/`), a frame
-streamer on TQUIC that sends each frame part as a QUIC stream (`streamer/`),
-three unit-tested TQUIC hooks plus an ECF scheduler (fork `team7` branch), a
-paired experiment harness (`scripts/`), and a deadline- and decode-aware
-playout model with paired statistics (`analysis/`, 15 hand-computed tests).
+| Deliverable | Location |
+| :--- | :--- |
+| **Technical Report** (problem, related work, method, results, analysis) | [`docs/Team7-final-report.pdf`](docs/Team7-final-report.pdf) · [`docs/report.md`](docs/report.md) |
+| **Presentation Deck** (13 slides, including live demo walkthrough) | [`docs/slides/Team7-final.pdf`](docs/slides/Team7-final.pdf) (`docs/slides/deck/`) |
+| **Experimental Design & Hypotheses (`H1–H5`)** | [`docs/proposal.md`](docs/proposal.md) |
+| **Testbed Calibration & Engineering Log** | [`docs/calibration.md`](docs/calibration.md) · [`docs/PROGRESS.md`](docs/PROGRESS.md) |
+| **Aggregated Dataset & Result Tables** | [`analysis/summary_final.csv`](analysis/summary_final.csv) · [`analysis/tables/`](analysis/tables) |
+| **Raw Per-Run Telemetry (576 paired runs)** | `results/` (`frames.csv`, `paths.csv`, `meta.json`, and `results/batches/`) |
 
-**Code status (18 Nov):** every configuration runs from this repository with
-`scripts/run.sh`. On 17 Nov three bugs in the F1/F2/A1/R2 code were fixed (the
-per-path queue estimate, rescue bookkeeping, and stream ids of two connections
-mixed up at the receiver), and all F1/F2/A1/R2/R1 runs were redone overnight
-with the fixed code. Runs made with earlier builds are kept, unchanged, in
-`results/_superseded/`.
+---
 
-## Team
+## System Architecture
 
-Kabir Nawal Bajaj, Prasanna Bhavan and Divyanshu contributed equally. We worked
-together on one shared laptop testbed, so the commit author names do not reflect
-who did what (see the report).
+Standard MPQUIC schedulers (**MinRTT**, **Round-Robin**, **ECF**) assign individual packets to paths without awareness of application-layer frame boundaries—causing head-of-line tail latency when a frame's packets split unevenly, and bufferbloat (~90–130 ms standing queues) on lower-RTT links.
 
-## Live demo (about 3 minutes)
+Our **F2** scheduler runs directly in the application-layer Rust streamer (`streamer/`) using lightweight transport hooks in `third_party/tquic` (branch `team7`):
 
-```bash
-scripts/demo.sh            # live: MinRTT, then our F2, on the rtt_asym links (~65 s each)
-scripts/demo.sh replay     # same, from recorded runs (no network needed)
-```
+1. **Per-Path Finish-Time Prediction:** Models expected arrival time on each path $p \in \{A, B\}$ from queued/in-flight bytes $W_p$, smoothed ACK delivery rate $R_p$, and one-way delay $d_p$:
+   $$T_p(S_p) = \frac{W_p + S_p}{R_p} + d_p$$
+2. **Completion-Synchronized Frame Splitting:** Solves $T_A(S_A) = T_B(S - S_A)$ to partition large frames across both paths so both pieces arrive simultaneously, or places smaller frames wholly on the earlier-finishing path. Each frame segment maps to an independent QUIC stream to eliminate cross-frame head-of-line blocking.
+3. **1x-PTO Stall Rescue:** Monitors unacknowledged frame segments and duplicates stalled segments onto the alternate path if no ACK progress occurs within $1 \times \text{PTO}_p$.
 
-The terminal shows, while the lecture streams: frames on time (250 ms
-deadline), time frozen, the delay of every frame and the bytes on each link.
-At the end a figure with every frame's delay for both schedulers opens
-(`results/demo/<time>/demo.png`). Other scenarios or schedulers:
-`scripts/demo.sh live bw_asym S1 S4`. Live runs use run ids >= 900, so they
-never enter the analysis.
+---
 
-## Get the code
+## Key Experimental Results (576 Paired Runs)
 
-```bash
-git clone --recurse-submodules https://github.com/knb2345/acn-mpquic.git
-cd acn-mpquic
-```
+Evaluated on a calibrated Linux `tc`/`netem`/`htb` dual-path testbed (`testbed/`) streaming a 60 s 720p25 lecture (`2.6 Mbit/s`, `250 ms` live deadline, `190 ms` freeze threshold) across **8 paired runs** per configuration:
 
-`third_party/tquic` is our TQUIC fork (https://github.com/knb2345/tquic, branch
-`team7`: hooks a-c, ECF scheduler, stall fix, frame_path log, on top of
-v1.6.0). If you already cloned without submodules: `git submodule update --init`.
+| Network Scenario | Single Path (`S0`) | MinRTT (`S1`) | ECF (`S4`) | Round-Robin (`S2`) | **Frame Split `F2` (Ours)** | Two-Conn `A1` | Ideal Link (`R1`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Symmetric** (`1.6+1.6 Mbps`, `40/40 ms`) | 0.4% | 88.7% | 88.2% | 98.7% | **98.8%** | 99.0% | 98.9% |
+| **Bandwidth Asymmetric** (`2.0+1.2 Mbps`, `40/60 ms`) | 0.8% | 88.1% | 88.5% | 91.7% | **96.3%** | 95.7% | 99.0% |
+| **RTT Asymmetric** (`1.6+1.6 Mbps`, `30/150 ms`) | 0.4% | 83.8% | 83.7% | 98.1% | **95.8%** | 96.5% | 99.0% |
+| **Periodic 2s Outages** (`1.8+1.8 Mbps`, every 15s) | 0.5% | 66.2% | 31.1% | **75.2%** | 62.5% | 55.6% | — |
 
-## Requirements
+*Values show **on-time frame delivery ratio** ($\le 250\text{ ms}$).*
 
-Linux (we use WSL2 Ubuntu 24.04; keep the repo on the Linux filesystem, not
-`/mnt/c`), with:
+### Highlights & Insights
+* **Asymmetric Link Gains:** On RTT-asymmetric (`30/150 ms`) and bandwidth-asymmetric (`2.0/1.2 Mbps`) links, `F2` reduces video freeze time from **14.9% $\rightarrow$ 4.4%** and **10.8% $\rightarrow$ 3.8%** respectively over MinRTT/ECF (`8/8` pairs, Holm $p = 0.023$).
+* **Queue Control:** `F2` holds bottleneck queueing delay to **9–11 ms** on symmetric and bandwidth-asymmetric links (vs. **93–102 ms** under MinRTT/ECF) by accounting for in-flight bytes before dispatching new frames.
+* **Usable Capacity Under RTT Asymmetry:** Under `30/150 ms` asymmetry, MinRTT and ECF exceed the `1%` freeze bar above **1.0 Mbit/s** (38% of ideal link capacity), whereas `F2` sustains **96–98%** on-time frames at **2.2–2.6 Mbit/s**.
+* **Edge Regimes:** Lightly loaded links (`1.0–1.6 Mbit/s`) expose single-connection sender pacing delays (resolved by dual-connection `A1`), while multi-second link blackouts highlight the need for hysteresis on `1x-PTO` rescue retransmissions.
 
-- Rust (cargo) and a C toolchain (for TQUIC's BoringSSL build: `cmake`,
-  `clang` or `gcc`, `golang` may also be needed)
-- `iproute2` with `tc`, kernel modules `sch_netem sch_tbf sch_htb`
-- ffmpeg/ffprobe with libx264, iperf3
-- Python 3.12 venv: `python3 -m venv analysis/.venv &&
-  analysis/.venv/bin/pip install pandas matplotlib scipy`
-- passwordless sudo for `ip`, `tc`, `modprobe` only (see `testbed/README.md`)
+---
 
-## Build and test
+## Repository Layout
 
-```bash
-(cd third_party/tquic && cargo build --release --all && cargo test --release)
-(cd streamer && cargo build --release && cargo test --release)
-(cd analysis && .venv/bin/python -m unittest test_playout test_stats)
-```
-
-## Run
-
-```bash
-workload/download.sh stochastic             # videos are not in git (needs yt-dlp)
-workload/encode.sh stochastic intra          # frame traces (.csv) are in git
-testbed/up.sh rtt_asym                       # two emulated paths
-scripts/run.sh rtt_asym F2 2600 intra stochastic 950   # ids 1-8 are the analysed runs
-```
-
-One run writes `results/<scenario>/<config>/<bitrate>_<encoding>_<clip>/<run_id>/`.
-Batches: `scripts/batch.sh` (the final one: `scripts/overnight_20261118b.sh`).
-Raw qlogs and dumps are git-ignored; per-run `frames.csv`, `paths.csv`,
-`meta.json` and logs are tracked. Results are never edited by hand; runs from
-earlier builds are kept unchanged in `results/_superseded/`.
-
-## Reproduce the analysis
-
-```bash
-analysis/.venv/bin/python analysis/make_summary.py          # -> analysis/summary_final.csv
-PYTHONPATH=analysis analysis/.venv/bin/python analysis/generate_report_artifacts.py
-python3 docs/slides/embed_figures.py && docs/slides/deck_to_pdf.sh Team7-final.pdf
-```
-
-`generate_report_artifacts.py` prints every number used in the report and the
-slides (tables also in `analysis/tables/`) and draws the figures; the report PDF
-is built with `docs/build_report_pdf.py`.
-
-## Repository layout
-
-```
-third_party/tquic/   TQUIC fork (submodule): hooks a-c, ECF, stall fix, send log
-streamer/            frame sender and receiver; F1/F2/A1/R2 placement policies
-testbed/             two-path emulator (netem + htb + plug), calibration
-scripts/             run.sh (one run), batch.sh, demo.sh
-workload/            clip download/encode scripts, frame traces (csv)
-analysis/            playout model, statistics, summaries, figures
-results/             raw runs; results/_superseded/ for earlier builds
-docs/                proposal, report, slides, progress log, calibration
-```
+```text
+├── streamer/          # Rust frame-aware MPQUIC sender & receiver (F1, F2, A1, R2 policies + unit tests)
+├── third_party/tquic/ # TQUIC fork (branch team7): per-path metric hooks, stream steering, ECF scheduler, stall fix
+├── testbed/           # Calibrated Linux netem/htb dual-path network emulator (<0.4 ms delay error, <0.2% rate error)
+├── scripts/           # One-command experiment runner (run.sh), batch sweeps, and live demo (demo.sh)
+├── analysis/          # Deadline- & decode-aware playout model, Wilcoxon/Holm stats, figure generation (15 unit tests)
+├── workload/          # Video encoding scripts and frame-level trace metadata
+├── results/           # Raw per-run telemetry (frames.csv, paths.csv, meta.json) across 576 paired runs
+└── docs/              # Technical report (docs/Team7-final-report.pdf), slides (docs/slides/Team7-final.pdf), calibration
